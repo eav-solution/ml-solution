@@ -4,7 +4,7 @@ Predicts whether an aircraft component will have an **unscheduled removal within
 
 **Result (test period, LightGBM):** catches 83.7 % of removals with 2.2 alerts per 100 active components (KPI: ≥ 80 %, ≤ 5).
 
-- Short report: **[SUMMARY.md](SUMMARY.md)** · full write-up: [REPORT.md](REPORT.md)
+- Report (the two models, results, deployment): **[REPORT.md](REPORT.md)**
 - Mock dataset: `<HF_DATASET_URL>` ([card](hf/README.md))
 
 ## Run
