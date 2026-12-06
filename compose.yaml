@@ -1,5 +1,5 @@
-# docker compose run --rm train   -> generate data, train 2 models, 5 explained examples, self-check
-# docker compose run --rm test    -> unit tests (trains first if data/models are missing, e.g. fresh clone)
+# docker compose run --rm train   -> generate data, train both models, self-check
+# docker compose run --rm test    -> unit tests (trains first on a fresh clone)
 x-app: &app
   build: .
   image: mro-poc
@@ -9,14 +9,8 @@ x-app: &app
 services:
   train:
     <<: *app
-    command:
-      - sh
-      - -c
-      - python generate_data.py && python train.py && python predict.py --examples && python check.py
+    command: sh -c "python generate_data.py && python train.py && python check.py"
 
   test:
     <<: *app
-    command:
-      - sh
-      - -c
-      - "{ [ -f data/snapshots.csv ] && [ -f artifacts/model_lgbm.joblib ] && [ -f artifacts/test_scored.csv ]; } || { python generate_data.py && python train.py; } && pytest -q"
+    command: sh -c "[ -f artifacts/model_lgbm.joblib ] || (python generate_data.py && python train.py); pytest -q"

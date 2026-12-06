@@ -1,7 +1,5 @@
-"""Train + compare 2 models, choose threshold, evaluate, monitor drift.
-
-Run:  python train.py   ->  artifacts/*.joblib, artifacts/metrics.json, artifacts/test_scored.csv, figures/*.png
-"""
+"""Train Logistic Regression and LightGBM, pick the alert threshold on validation, evaluate on test.
+Run: python train.py -> artifacts/ (models, metrics.json, examples.md), figures/"""
 import json
 from pathlib import Path
 
@@ -11,332 +9,147 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import shap
-from sklearn.calibration import calibration_curve
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from features import (CATEGORICALS, NUMERIC_FEATURES, TEST_START, TRAIN_END, VAL_END, VAL_START,
-                      Winsorizer, add_features, to_risk_score, apply_baselines, apply_category_maps, clean, fit_baselines,
-                      fit_category_maps, load_data, pick_holdout_aircraft, split)
+from features import CATEGORICALS, FEATURES, add_features, apply_prep, fit_prep, load_data, risk_score, split
+from predict import reasons
 
-MAX_ALERT_RATE = 0.05     # <= 5 alerts / 100 active components, per scoring run
-MIN_RECALL = 0.80         # catch >= 80% of actual removals
-
-# ---------------------------------------------------------------------------
-# Metrics from the MRO point of view
-#   - scoring date = each snapshot day (every 2 days), all active components are scored
-#   - alert when score >= threshold (the same condition everywhere)
-#   - alert rate = alerts / active components on each scoring date
-#   - event recall = share of actual removals with >= 1 alert in the 30 cycles before
-# ---------------------------------------------------------------------------
+MAX_ALERT_RATE, MIN_RECALL = 0.05, 0.80
+COST_MISS, COST_FALSE_ALARM = 50_000, 1_500   # assumed USD: missed removal (AOG, delay) vs false alarm
 
 
-def distinct_alert_rate(df: pd.DataFrame, scores, thr: float, block_days: int = 6) -> float:
-    """Secondary metric (not a KPI): split the period into 6-day blocks (~30 cycles),
-    count DISTINCT components alerted / active components in each block."""
-    block = (df["snapshot_date"] - df["snapshot_date"].min()).dt.days // block_days
-    alerted = df["component_serial"].where(np.asarray(scores) >= thr)
-    return float((alerted.groupby(block).nunique() / df["component_serial"].groupby(block).nunique()).mean())
+def kpi(df, score, thr):
+    """MRO metrics at one threshold: alert rate per scoring date, recall per removal event."""
+    alert = pd.Series(np.asarray(score) >= thr, index=df.index)
+    pos = df["label"] == 1
+    rate = alert.groupby(df["snapshot_date"]).mean()
+    caught = alert[pos].groupby(df.loc[pos, "removal_id"]).any()
+    return {"event_recall": caught.mean(), "alert_rate_mean": rate.mean(), "alert_rate_max": rate.max(),
+            "precision": pos[alert].mean(), "missed": int((~caught).sum()), "false_alarms": int((alert & ~pos).sum())}
 
 
-def _kpi_scanner(df: pd.DataFrame, scores):
-    """Single source of KPI values. Pre-computes date / event codes so thousands of thresholds are fast to try."""
-    scores = np.asarray(scores)
-    d_codes, _ = pd.factorize(df["snapshot_date"])
-    n_per_date = np.bincount(d_codes)
-    pos = (df["label"] == 1).to_numpy()
-    e_codes, events = pd.factorize(df["removal_id"].to_numpy()[pos])
-
-    def evaluate(thr: float) -> dict:
-        a = scores >= thr
-        rate = np.bincount(d_codes, weights=a, minlength=len(n_per_date)) / n_per_date
-        caught = np.bincount(e_codes, weights=a[pos], minlength=len(events)) > 0
-        return {"alert_rate_mean": float(rate.mean()), "alert_rate_max": float(rate.max()),
-                "event_recall": float(caught.mean()) if len(events) else None,
-                "row_recall": float(a[pos].mean()) if pos.any() else None,
-                "precision": float(pos[a].mean()) if a.any() else None,
-                "missed_events": int((~caught).sum()), "false_alarms": int((a & ~pos).sum())}
-    return evaluate
+def choose_threshold(df, score):
+    """Cheapest threshold (assumed MRO cost) within the alert budget that reaches the recall target.
+    If none reaches it, the budget wins: lowest threshold within budget."""
+    rows = [(t, kpi(df, score, t)) for t in np.unique(score)]
+    within = [(t, k) for t, k in rows if k["alert_rate_mean"] <= MAX_ALERT_RATE + 1e-9]
+    good = [(t, k) for t, k in within if k["event_recall"] >= MIN_RECALL]
+    if not good:
+        return float(within[0][0])
+    return float(min(good, key=lambda r: r[1]["missed"] * COST_MISS + r[1]["false_alarms"] * COST_FALSE_ALARM)[0])
 
 
-def choose_threshold(df: pd.DataFrame, scores, max_alert_rate: float = 0.05, min_recall: float = 0.80,
-                     cost_miss: float = 50_000, cost_false_alarm: float = 1_500) -> tuple[float, dict]:
-    """Among thresholds meeting both constraints (mean alert rate <= max_alert_rate, recall >= min_recall),
-    pick the one with the lowest (assumed) MRO COST: missed removals x cost_miss + false alarms
-    x cost_false_alarm. If none meets both -> the alert budget wins: take the lowest threshold
-    still within budget (highest possible recall)."""
-    scores = np.asarray(scores)
-    uniq = np.unique(scores)
-    cands = uniq if len(uniq) <= 2000 else np.unique(np.quantile(scores, np.linspace(0.80, 1, 2001)))
-    cands = np.append(cands, np.inf)        # 'no alerts at all' is always within budget
-    evaluate = _kpi_scanner(df, scores)
-    results = [(t, evaluate(t)) for t in cands]
-    feasible = [(t, r) for t, r in results if r["alert_rate_mean"] <= max_alert_rate + 1e-9]   # float tolerance
-    good = [(t, r) for t, r in feasible if r["event_recall"] >= min_recall]
-    if good:   # lowest cost; ties go to the higher threshold (fewer alerts)
-        thr, info = min(good, key=lambda x: (mro_cost(x[1], cost_miss, cost_false_alarm), -x[0]))
-    else:
-        thr, info = min(feasible, key=lambda x: x[0])
-    return float(thr), {**info, "met_kpi": bool(good)}
-
-
-def psi(expected, actual, bins: int = 10) -> float:
-    """Population Stability Index: < 0.1 stable, 0.1-0.2 watch, > 0.2 significant drift."""
-    e = pd.Series(expected).dropna().to_numpy()
-    a = pd.Series(actual).dropna().to_numpy()
-    edges = np.unique(np.quantile(e, np.linspace(0, 1, bins + 1))[1:-1])
-    e_frac = np.bincount(np.digitize(e, edges), minlength=len(edges) + 1) / len(e)
-    a_frac = np.bincount(np.digitize(a, edges), minlength=len(edges) + 1) / len(a)
-    e_frac, a_frac = e_frac + 1e-6, a_frac + 1e-6
-    return float(np.sum((a_frac - e_frac) * np.log(a_frac / e_frac)))
-
-
-def mro_cost(r: dict, cost_miss: float = 50_000, cost_false_alarm: float = 1_500) -> float:
-    """ASSUMED cost from a _kpi_scanner result: a missed removal (AOG/delay) vs a false alarm."""
-    return r["missed_events"] * cost_miss + r["false_alarms"] * cost_false_alarm
-
-
-def evaluate(df: pd.DataFrame, scores, thr: float) -> dict:
-    """All MRO metrics of one model at one threshold."""
-    info = _kpi_scanner(df, scores)(thr)
-    info["distinct_alert_rate"] = distinct_alert_rate(df, scores, thr)
-    info["met_kpi"] = info["event_recall"] >= MIN_RECALL and info["alert_rate_mean"] <= MAX_ALERT_RATE + 1e-9
-    return info
-
-
-# ---------------------------------------------------------------------------
-# Hai model
-# ---------------------------------------------------------------------------
-
-def build_lr(C: float) -> Pipeline:
-    """Model 1 — Logistic Regression: easy-to-explain baseline (one coefficient per feature)."""
-    numeric = Pipeline([
-        ("winsor", Winsorizer(0.01, 0.99)),                                 # outlier
-        ("impute", SimpleImputer(strategy="median", add_indicator=True)),   # missing + *_missing columns
-        ("scale", StandardScaler()),
-    ])
-    categorical = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=0.01)
-    pre = ColumnTransformer([("num", numeric, NUMERIC_FEATURES), ("cat", categorical, CATEGORICALS)])
-    return Pipeline([("pre", pre),
-                     ("clf", LogisticRegression(class_weight="balanced", C=C, max_iter=2000))])
-
-
-def build_lgbm(scale_pos_weight: float) -> lgb.LGBMClassifier:
-    """Model 2 — LightGBM: many small trees, each fixing the previous ones' errors; handles NaN and categoricals natively."""
-    return lgb.LGBMClassifier(n_estimators=500, learning_rate=0.05, num_leaves=31,
-                              scale_pos_weight=scale_pos_weight, metric="average_precision",
-                              random_state=42, verbose=-1)
-
-
-def _segment(df, scores, thr, mask) -> dict:
-    sub = df[mask.to_numpy()]
-    s = np.asarray(scores)[mask.to_numpy()]
-    if len(sub) == 0:
-        return {"rows": 0}
-    r = _kpi_scanner(sub, s)(thr)
-    return {"rows": len(sub), "events": int(sub.loc[sub["label"] == 1, "removal_id"].nunique()),
-            "event_recall": r["event_recall"], "alert_rate_mean": r["alert_rate_mean"]}
+def psi(ref, cur, bins=10):
+    """Population Stability Index: < 0.1 stable, 0.1-0.2 watch, > 0.2 drift."""
+    ref, cur = pd.Series(ref).dropna(), pd.Series(cur).dropna()
+    edges = np.unique(ref.quantile(np.linspace(0, 1, bins + 1)[1:-1]))
+    r, c = (np.bincount(np.digitize(x, edges), minlength=len(edges) + 1) / len(x) + 1e-6 for x in (ref, cur))
+    return float(np.sum((c - r) * np.log(c / r)))
 
 
 def main():
     Path("artifacts").mkdir(exist_ok=True)
     Path("figures").mkdir(exist_ok=True)
-
-    # 1) Load + clean + build features
-    snaps, removals = load_data()
-    df = add_features(clean(snaps), removals)
-
-    # 2) Split: by time + hold out 15% of aircraft + purge
-    holdout = pick_holdout_aircraft(df["aircraft_id"])
+    df = add_features(load_data())
+    ids = sorted(df["aircraft_id"].unique())
+    holdout = set(np.random.default_rng(42).choice(ids, round(0.15 * len(ids)), replace=False))
     train, val, test = split(df, holdout)
+    prep = fit_prep(train)
+    X_tr, X_va, X_te = (apply_prep(x, prep) for x in (train, val, test))
+    y_tr, y_va = train["label"], val["label"]
 
-    # 3) Statistics fitted on train only, then applied to all 3 sets
-    baselines = fit_baselines(train)
-    cat_maps = fit_category_maps(train)
-    train, val, test = [apply_category_maps(apply_baselines(x, baselines), cat_maps) for x in (train, val, test)]
-    cols = NUMERIC_FEATURES + CATEGORICALS
-    y_tr, y_va = train["label"].to_numpy(), val["label"].to_numpy()
+    numeric = make_pipeline(SimpleImputer(strategy="median", add_indicator=True), StandardScaler())
+    lr = Pipeline([("prep", ColumnTransformer([("num", numeric, FEATURES),
+                                               ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICALS)])),
+                   ("clf", LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000))]).fit(X_tr, y_tr)
+    lgbm = lgb.LGBMClassifier(n_estimators=500, learning_rate=0.05, scale_pos_weight=(y_tr == 0).sum() / y_tr.sum(),
+                              metric="average_precision", random_state=42, verbose=-1)
+    lgbm.fit(X_tr, y_tr, eval_X=(X_va,), eval_y=(y_va,), callbacks=[lgb.early_stopping(50, verbose=False)])
 
-    # 4) Logistic Regression: choose C by validation PR-AUC
-    best = None
-    for C in (0.01, 0.1, 1.0):
-        m = build_lr(C).fit(train[cols], y_tr)
-        ap = average_precision_score(y_va, m.predict_proba(val[cols])[:, 1])
-        print(f"LR C={C}: val PR-AUC={ap:.4f}")
-        if best is None or ap > best[0]:
-            best = (ap, C, m)
-    lr = best[2]
-
-    # 5) LightGBM: scale_pos_weight = neg/pos (class imbalance), early stopping on validation
-    spw = (y_tr == 0).sum() / (y_tr == 1).sum()
-    lgbm = build_lgbm(spw).fit(train[cols], y_tr, eval_X=(val[cols],), eval_y=(y_va,),
-                               callbacks=[lgb.early_stopping(50, verbose=False)])
-    print(f"LGBM: best_iteration={lgbm.best_iteration_}, scale_pos_weight={spw:.1f}")
-
-    # 6) Choose threshold on VALIDATION, apply unchanged to TEST
     metrics, scores = {}, {}
     for name, model in (("lr", lr), ("lgbm", lgbm)):
-        p_va = model.predict_proba(val[cols])[:, 1]
-        p_te = model.predict_proba(test[cols])[:, 1]
-        # Alert and threshold use the 0-100 risk score (1 decimal), the exact number the user sees
-        s_va, s_te = to_risk_score(p_va), to_risk_score(p_te)
-        thr, _ = choose_threshold(val, s_va, MAX_ALERT_RATE, MIN_RECALL)
-        scores[name] = (s_va, s_te, thr, p_te)
-        metrics[name] = {
-            "threshold": thr,
-            "pr_auc": {"val": average_precision_score(y_va, p_va), "test": average_precision_score(test["label"], p_te)},
-            "roc_auc": {"val": roc_auc_score(y_va, p_va), "test": roc_auc_score(test["label"], p_te)},
-            "val": evaluate(val, s_va, thr),
-            "test": evaluate(test, s_te, thr),
-        }
-    metrics["lr"]["C"] = best[1]
-    metrics["lgbm"]["best_iteration"] = int(lgbm.best_iteration_)
+        p_va, p_te = model.predict_proba(X_va)[:, 1], model.predict_proba(X_te)[:, 1]
+        s_va, s_te = risk_score(p_va), risk_score(p_te)
+        thr = choose_threshold(val, s_va)
+        scores[name] = (s_va, s_te, p_te)
+        metrics[name] = {"threshold": thr, "pr_auc_test": average_precision_score(test["label"], p_te),
+                         "roc_auc_test": roc_auc_score(test["label"], p_te),
+                         "val": kpi(val, s_va, thr), "test": kpi(test, s_te, thr)}
+        joblib.dump({"model": model, "prep": prep, "threshold": thr}, f"artifacts/model_{name}.joblib")
 
-    # 7) Results by segment (LightGBM, test)
-    s_va, s_te, thr, _ = scores["lgbm"]
-    months = test["snapshot_date"].dt.to_period("M").astype(str)
-    metrics["segments"] = {
-        "seen_aircraft": _segment(test, s_te, thr, ~test["aircraft_id"].isin(holdout)),
-        "unseen_aircraft": _segment(test, s_te, thr, test["aircraft_id"].isin(holdout)),
-        "new_components": _segment(test, s_te, thr, test["is_new_component"] == 1),
-        "sensors_missing_ge1": _segment(test, s_te, thr, test["n_sensors_missing"] >= 1),
-        "by_month": {mo: _segment(test, s_te, thr, months == mo) for mo in sorted(months.unique())},
-    }
-
-    # 8) Drift: PSI between train and each month of validation + test
-    psi_feats = ["temp", "temp_dev", "vibration", "vibration_slope5", "faults_major_30d", "cycles_since_install"]
-    s_tr = to_risk_score(lgbm.predict_proba(train[cols])[:, 1])
-    later = pd.concat([val.assign(_s=s_va), test.assign(_s=s_te)])
-    later_months = later["snapshot_date"].dt.to_period("M").astype(str)
-    metrics["psi"] = {f: {mo: psi(train[f], later.loc[later_months == mo, f]) for mo in sorted(later_months.unique())}
-                      for f in psi_feats}
-    metrics["psi"]["score"] = {mo: psi(s_tr, later.loc[later_months == mo, "_s"]) for mo in sorted(later_months.unique())}
-
-    metrics["split"] = {
-        "train": ["2023-01-01", TRAIN_END], "val": [VAL_START, VAL_END], "test": [TEST_START, "2025-12-31"],
-        "holdout_aircraft": sorted(holdout),
-        "rows": {"train": len(train), "val": len(val), "test": len(test)},
-        "positive_rate": {"train": float(y_tr.mean()), "val": float(y_va.mean()), "test": float(test["label"].mean())},
-        "events": {k: int(x.loc[x["label"] == 1, "removal_id"].nunique()) for k, x in
-                   (("train", train), ("val", val), ("test", test))},
-    }
+    s_va, s_te, _ = scores["lgbm"]
+    thr = metrics["lgbm"]["threshold"]
+    month = test["snapshot_date"].dt.strftime("%Y-%m")
+    pump = test["component_type"] == "pump"
+    segments = {"unseen_aircraft": test["aircraft_id"].isin(holdout), "new_components": test["is_new_component"] == 1,
+                "sensor_missing": test["n_sensors_missing"] > 0}
+    metrics["segments"] = {k: kpi(test[m], s_te[m.to_numpy()], thr) for k, m in segments.items()}
+    metrics["pump_by_month"] = {mo: kpi(test[m], s_te[m.to_numpy()], thr)
+                                for mo in sorted(month.unique()) for m in [pump & (month == mo)]}
+    later = pd.concat([X_va, X_te]).assign(score=np.r_[s_va, s_te],
+                                           month=pd.concat([val, test])["snapshot_date"].dt.strftime("%Y-%m"))
+    ref = X_tr.assign(score=risk_score(lgbm.predict_proba(X_tr)[:, 1]))
+    metrics["psi"] = {f: {mo: psi(ref[f], g[f]) for mo, g in later.groupby("month")}
+                      for f in ["temp", "temp_dev", "vibration", "faults_major_30d", "score"]}
+    metrics["holdout_aircraft"] = sorted(holdout)
+    metrics["best_iteration"] = int(lgbm.best_iteration_)
     with open("artifacts/metrics.json", "w") as f:
-        json.dump(metrics, f, indent=2, default=lambda o: o.item())   # numpy scalar -> Python number
+        json.dump(metrics, f, indent=2, default=lambda o: o.item())
 
-    # 9) Save models (with everything needed to score new data exactly as in training)
-    for name, model in (("lr", lr), ("lgbm", lgbm)):
-        joblib.dump({"model": model, "threshold": scores[name][2], "baselines": baselines,
-                     "category_maps": cat_maps, "numeric_features": NUMERIC_FEATURES,
-                     "categoricals": CATEGORICALS}, f"artifacts/model_{name}.joblib")
-    out = test.assign(score_lr=scores["lr"][1], score_lgbm=s_te, alert_lgbm=s_te >= thr)
-    out.to_csv("artifacts/test_scored.csv", index=False)
-
-    _figures(test, val, scores, lr, lgbm, cols, metrics)
-    _print_summary(metrics)
+    write_examples(test, X_te, s_te, thr, lgbm)
+    figures(test, X_te, scores, metrics, lgbm)
+    print(pd.DataFrame({k: {"threshold": metrics[k]["threshold"], "pr_auc": metrics[k]["pr_auc_test"], **metrics[k]["test"]}
+                        for k in ("lr", "lgbm")}).round(3))
 
 
-def _figures(test, val, scores, lr, lgbm, cols, metrics):
-    y_te = test["label"].to_numpy()
+def write_examples(test, X, s, thr, model):
+    """3 true positives, 1 false positive, 1 false negative from the test period, with reasons."""
+    t = test.assign(score=s)
+    alert, pos = t["score"] >= thr, t["label"] == 1
+    picks = [("True positive", t[alert & pos].sort_values("score", ascending=False).drop_duplicates("removal_id").head(3)),
+             ("False positive", t[alert & ~pos].nlargest(1, "score")),
+             ("False negative", t[pos & ~t["removal_id"].isin(t.loc[alert & pos, "removal_id"])].nlargest(1, "score"))]
+    lines = [f"# Example predictions (test, LightGBM, alert at risk score >= {thr})", ""]
+    for kind, rows in picks:
+        for (_, r), why in zip(rows.iterrows(), reasons(model, X.loc[rows.index])):
+            lines += [f"## {kind}: {r['component_type']} {r['part_number']} ({r['manufacturer']}), "
+                      f"{r['position_id']}, {r['snapshot_date'].date()}",
+                      f"Risk score **{r['score']}**", *[f"- {w}" for w in why], ""]
+    Path("artifacts/examples.md").write_text("\n".join(lines))
+
+
+def figures(test, X_te, scores, metrics, lgbm):
+    y = test["label"]
     names = {"lr": "Logistic Regression", "lgbm": "LightGBM"}
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11, 4.5))
+    for k in names:
+        p, r, _ = precision_recall_curve(y, scores[k][2])
+        a.plot(r, p, label=f"{names[k]} (AP={metrics[k]['pr_auc_test']:.3f})")
+        pts = [kpi(test, scores[k][1], t) for t in np.arange(80, 100, 0.25)]
+        b.plot([100 * q["alert_rate_mean"] for q in pts], [q["event_recall"] for q in pts], label=names[k])
+    a.set(xlabel="Recall (rows)", ylabel="Precision", title="Precision-recall (test)")
+    b.axvline(5, ls="--", c="red"); b.axhline(0.8, ls="--", c="red")
+    b.set(xlabel="Alerts per 100 active components", ylabel="Removals caught", title="Recall vs alert budget (test)")
+    a.legend(); b.legend(); fig.tight_layout(); fig.savefig("figures/model_comparison.png", dpi=120)
 
-    # PR curve
-    plt.figure(figsize=(6, 5))
-    for k in ("lr", "lgbm"):
-        p, r, _ = precision_recall_curve(y_te, scores[k][3])
-        plt.plot(r, p, label=f"{names[k]} (AP={metrics[k]['pr_auc']['test']:.3f})")
-    plt.axhline(y_te.mean(), ls=":", c="grey", label=f"Random ({y_te.mean():.3f})")
-    plt.xlabel("Recall (row level)"); plt.ylabel("Precision"); plt.title("Precision-Recall curve (test)")
-    plt.legend(); plt.tight_layout(); plt.savefig("figures/pr_curves.png", dpi=120); plt.close()
+    plt.figure(figsize=(8, 4))
+    for f, by_month in metrics["psi"].items():
+        plt.plot(list(by_month), list(by_month.values()), marker="o", label=f)
+    plt.axhline(0.2, ls="--", c="red", label="PSI 0.2")
+    plt.xticks(rotation=45); plt.ylabel("PSI vs train"); plt.title("Drift by month (val + test)")
+    plt.legend(fontsize=8); plt.tight_layout(); plt.savefig("figures/psi_by_month.png", dpi=120)
 
-    # Event recall vs alert rate
-    plt.figure(figsize=(6, 5))
-    for k in ("lr", "lgbm"):
-        ev = _kpi_scanner(test, scores[k][1])
-        thrs = np.quantile(scores[k][1], np.linspace(0.80, 0.999, 120))
-        pts = [ev(t) for t in thrs]
-        plt.plot([p["alert_rate_mean"] * 100 for p in pts], [p["event_recall"] for p in pts], label=names[k])
-        chosen = metrics[k]["test"]
-        plt.scatter(chosen["alert_rate_mean"] * 100, chosen["event_recall"], zorder=5)
-    plt.axvline(5, ls="--", c="red", lw=1); plt.axhline(0.8, ls="--", c="red", lw=1)
-    plt.xlabel("Alerts per 100 active components (per scoring date)"); plt.ylabel("Event recall")
-    plt.title("Removals caught vs alert budget (test)\n(dots = threshold chosen on validation)")
-    plt.legend(); plt.tight_layout(); plt.savefig("figures/recall_vs_alert_rate.png", dpi=120); plt.close()
-
-    # Score distribution
-    plt.figure(figsize=(6, 4))
-    s = scores["lgbm"][1]
-    plt.hist(s[y_te == 0], bins=60, alpha=0.6, label="No removal", log=True)
-    plt.hist(s[y_te == 1], bins=60, alpha=0.6, label="Removal within 30 cycles", log=True)
-    plt.axvline(scores["lgbm"][2], c="red", ls="--", label="Threshold")
-    plt.xlabel("LightGBM risk score (0-100)"); plt.ylabel("Count (log)"); plt.legend(); plt.tight_layout()
-    plt.savefig("figures/score_distribution.png", dpi=120); plt.close()
-
-    # Calibration
-    plt.figure(figsize=(5, 5))
-    for k in ("lr", "lgbm"):
-        pt, pp = calibration_curve(y_te, scores[k][3], n_bins=10, strategy="quantile")
-        plt.plot(pp, pt, marker="o", label=names[k])
-    plt.plot([0, 1], [0, 1], ls=":", c="grey")
-    plt.xscale("log"); plt.yscale("log")
-    plt.xlabel("Predicted probability"); plt.ylabel("Observed removal rate"); plt.title("Calibration (test)")
-    plt.legend(); plt.tight_layout(); plt.savefig("figures/calibration.png", dpi=120); plt.close()
-
-    # Logistic Regression coefficients
-    coef = pd.Series(lr.named_steps["clf"].coef_[0], index=lr.named_steps["pre"].get_feature_names_out())
-    top = coef.reindex(coef.abs().sort_values(ascending=False).index[:15])[::-1]
-    plt.figure(figsize=(7, 5))
-    plt.barh(top.index, top.values, color=np.where(top.values > 0, "tab:red", "tab:blue"))
-    plt.xlabel("Standardised coefficient (red = raises risk)"); plt.title("Logistic Regression — top 15")
-    plt.tight_layout(); plt.savefig("figures/lr_coefficients.png", dpi=120); plt.close()
-
-    # SHAP (LightGBM's built-in TreeSHAP via pred_contrib)
-    sample = test[cols].sample(min(5000, len(test)), random_state=42)
-    contrib = lgbm.predict(sample, pred_contrib=True)[:, :-1]
-    shown = sample.copy()
-    for c in shown.select_dtypes("category"):
-        shown[c] = shown[c].cat.codes
-    shap.summary_plot(contrib, shown, max_display=15, show=False)
-    plt.title("LightGBM — SHAP summary (test sample)"); plt.tight_layout()
-    plt.savefig("figures/shap_summary.png", dpi=120); plt.close()
-
-    # PSI by month
-    plt.figure(figsize=(8, 4.5))
-    for f, by_m in metrics["psi"].items():
-        plt.plot(list(by_m), list(by_m.values()), marker="o", label=f, lw=2.5 if f == "score" else 1.2)
-    plt.axhline(0.2, ls="--", c="red", lw=1, label="PSI 0.2 (investigate)")
-    plt.axvline(5.5, ls=":", c="grey"); plt.text(5.6, plt.ylim()[1] * 0.9, "test period →", fontsize=8)
-    plt.xticks(rotation=45); plt.ylabel("PSI vs training data"); plt.title("Drift monitoring by month")
-    plt.legend(fontsize=7, ncol=2); plt.tight_layout(); plt.savefig("figures/psi_by_month.png", dpi=120); plt.close()
-
-    # Assumed MRO cost by threshold (validation)
-    s_va, _, thr, _ = scores["lgbm"]
-    thrs = np.quantile(s_va, np.linspace(0.85, 0.999, 60))
-    ev = _kpi_scanner(val, s_va)
-    rates = [ev(t)["alert_rate_mean"] * 100 for t in thrs]
-    costs = [mro_cost(ev(t)) / 1e6 for t in thrs]
-    plt.figure(figsize=(6, 4))
-    plt.plot(rates, costs, marker=".")
-    plt.axvline(ev(thr)["alert_rate_mean"] * 100, c="red", ls="--", label="Chosen threshold")
-    plt.xlabel("Alerts per 100 active components"); plt.ylabel("Expected cost (USD million, assumed)")
-    plt.title("Assumed cost: missed removal $50k vs false alarm $1.5k (validation)")
-    plt.legend(); plt.tight_layout(); plt.savefig("figures/cost_vs_threshold.png", dpi=120); plt.close()
-
-
-def _print_summary(m):
-    rows = ["threshold", "pr_auc", "roc_auc", "event_recall", "row_recall", "alert_rate_mean",
-            "alert_rate_max", "precision", "distinct_alert_rate", "met_kpi"]
-    print(f"\n{'TEST':<22}{'LogReg':>12}{'LightGBM':>12}")
-    for r in rows:
-        vals = []
-        for k in ("lr", "lgbm"):
-            v = m[k][r] if r == "threshold" else m[k][r]["test"] if r in ("pr_auc", "roc_auc") else m[k]["test"][r]
-            vals.append(f"{v:>12.4f}" if not isinstance(v, bool) else f"{str(v):>12}")
-        print(f"{r:<22}{''.join(vals)}")
-    print("\nPSI(score) by month:", {k: round(v, 3) for k, v in m["psi"]["score"].items()})
+    sample = X_te.sample(5000, random_state=42)
+    plt.figure()
+    shap.summary_plot(lgbm.predict(sample, pred_contrib=True)[:, :-1],
+                      sample.apply(lambda c: c.cat.codes if c.dtype == "category" else c), max_display=15, show=False)
+    plt.tight_layout(); plt.savefig("figures/shap_summary.png", dpi=120)
+    plt.close("all")
 
 
 if __name__ == "__main__":
