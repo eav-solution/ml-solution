@@ -17,14 +17,15 @@ docker compose run --rm test                       # unit tests
 docker compose run --rm train python predict.py    # risk scores for latest date
 ```
 
-## Files
+## Where to look
 
-| File | Purpose |
+| Criterion | Code |
 |---|---|
-| `generate_data.py` | synthetic fleet, sensors, fault codes, removals |
-| `features.py` | cleaning, features, leakage-safe split |
-| `train.py` | Logistic Regression vs LightGBM, threshold, metrics, drift, examples, figures |
-| `predict.py` | risk score + top-3 reasons per component |
-| `check.py` | leakage + KPI assertions |
-| `hf/README.md` | HuggingFace dataset card |
-| `docs/` | design spec and implementation plan |
+| Data preparation | `features.py`: `add_features` (sensor errors, rolling features), `apply_prep` (baselines, unseen categories) |
+| Data splitting | `features.py`: `split` (time split, purge, held-out aircraft); `check.py` asserts it |
+| Modeling | `train.py`: `main` (Logistic Regression vs LightGBM) |
+| Evaluation | `train.py`: `kpi`, `choose_threshold` (alert budget, recall, assumed MRO cost) |
+| Explainability | `predict.py`: `reasons` (top-3 SHAP drivers per component) |
+| Production / drift | `predict.py`: `score`; `train.py`: `psi`, segments |
+
+`generate_data.py` only builds the synthetic dataset (card: `hf/README.md`). Tests: `tests/test_core.py`.

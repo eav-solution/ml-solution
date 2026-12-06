@@ -68,19 +68,14 @@ Both catch the same share of removals. LightGBM does it with **42 % fewer false 
 
 **Threshold.** Chosen on validation only, then frozen. Keep the thresholds that meet both KPI limits. Among them, take the one with the lowest assumed cost: **$50,000 per missed removal** (AOG, delay) and **$1,500 per false alarm** (troubleshooting). For LightGBM this gives a risk score of **90.8 / 100**.
 
-![Model comparison](figures/model_comparison.png)
-
-Right chart: at every alert budget, LightGBM catches more removals. About 12 % of failures give no warning, so no model can catch them.
+On test, LightGBM catches more removals than Logistic Regression at every alert budget. About 12 % of failures give no warning, so no model can catch them.
 
 **Hard cases (LightGBM):** unseen aircraft 80.6 % caught; components with a missing sensor 67 %; brand-new components 54 % (only 13 events).
 
 ## 3. Example predictions and explanations
 
 Each alert comes with its **top 3 reasons**: the features that pushed this component's risk up the most (SHAP values from LightGBM).
-
-![SHAP summary](figures/shap_summary.png)
-
-Vibration above the normal level for the component type is the strongest driver, then temperature above normal and rising trends.
+ Across the test set, vibration above the normal level for the component type is the strongest driver, then temperature above normal and rising trends.
 
 | Case | Score | Top reasons |
 |---|---|---|
@@ -96,9 +91,7 @@ All 5 examples: `artifacts/examples.md`.
 - **Daily batch:** after the nightly data load, score every active component with the same feature code used in training. The saved model carries its threshold and fitted statistics.
 - **Human in the loop:** alerts go to Maintenance Control, ranked by risk with reasons. An engineer decides: inspect, plan a replacement, or no action. The model never removes a part on its own. Engineer decisions flow back as labels.
 - **Monitoring:** missing-data rate, drift per feature (PSI), alerts per 100 per day, recall and precision once outcomes are known, the same metrics per component type.
-- **Drift example:** in the synthetic data, pump temperature sensors start reading high in July 2025. PSI for temperature crosses the 0.2 alarm in October. Fleet recall still looks fine, but pump alert precision falls from 0.74 to 0.23: only per-segment monitoring shows it.
-
-![PSI by month](figures/psi_by_month.png)
+- **Drift example:** in the synthetic data, pump temperature sensors start reading high in July 2025. PSI for temperature crosses the 0.2 alarm in October (0.24) and reaches 0.44 in December. Fleet recall still looks fine, but pump alert precision falls from 0.74 to 0.23: only per-segment monitoring shows it.
 
 - **Retraining:** monthly or when a monitor fires, with the same split and threshold rule. A new model replaces the old one only if it does better on recent data. Fix sensor problems at the source first.
 - **New components:** a "new component" flag plus fleet-level context; a new part number never breaks scoring. **Missing data:** handled by both models; a sensor outage should also raise a data-quality ticket.
