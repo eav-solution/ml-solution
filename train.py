@@ -21,13 +21,20 @@ MAX_ALERT_RATE, MIN_RECALL = 0.05, 0.80        # KPI: <= 5 alerts / 100 componen
 COST_MISS, COST_FALSE_ALARM = 50_000, 1_500    # assumed USD: missed removal (AOG) vs false alarm
 
 
-def kpi(df, score, thr):
-    """Alert rate per scoring date; recall per removal event (>= 1 alert in its 30-cycle window)."""
+def kpi(df, score, thr, seg=None):
+    """Alert rate per scoring date; recall per removal event (>= 1 alert in its 30-cycle window).
+    Worst day = max over near-full-fleet dates (the last dates are censored down to a few components).
+    seg (row mask): rates on those rows; recall for events with >= 1 row in it, an alert on any snapshot counts."""
     alert = pd.Series(np.asarray(score) >= thr, index=df.index)
     pos = df["label"] == 1
-    rate = alert.groupby(df["snapshot_date"]).mean()
     caught = alert[pos].groupby(df.loc[pos, "removal_id"]).any()
-    return {"event_recall": caught.mean(), "alert_rate_mean": rate.mean(), "alert_rate_max": rate.max(),
+    if seg is not None:
+        caught = caught.loc[df.loc[pos & seg, "removal_id"].unique()]
+        df, alert, pos = df[seg], alert[seg], pos[seg]
+    by_date = alert.groupby(df["snapshot_date"])
+    rate, n = by_date.mean(), by_date.size()
+    return {"event_recall": caught.mean(), "alert_rate_mean": rate.mean(),
+            "alert_rate_max": rate[n >= 0.9 * n.median()].max(),
             "precision": pos[alert].mean(), "missed": int((~caught).sum()), "false_alarms": int((alert & ~pos).sum())}
 
 
@@ -90,7 +97,7 @@ def main():
     segs = {"unseen_aircraft": test["aircraft_id"].isin(holdout), "new_components": test["is_new_component"] == 1,
             "sensor_missing": test["n_sensors_missing"] > 0,
             **{f"pump_{mo}": (test["component_type"] == "pump") & (month == mo) for mo in months}}
-    m["segments"] = {k: kpi(test[v], st[v.to_numpy()], thr) for k, v in segs.items()}
+    m["segments"] = {k: kpi(test, st, thr, v) for k, v in segs.items()}
     m["psi_temp_by_month"] = {mo: psi(X_tr["temp"], X_te.loc[month == mo, "temp"]) for mo in months}
     m["holdout_aircraft"] = sorted(holdout)
     Path("artifacts/metrics.json").write_text(json.dumps(m, indent=2, default=lambda o: o.item()))

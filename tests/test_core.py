@@ -34,6 +34,9 @@ def test_kpi_and_cheapest_threshold():
     s = np.zeros(200); s[:4] = 90; s[4] = 60; s[10] = 60
     assert kpi(d, s, 90)["event_recall"] == 0.8 and kpi(d, s, 90)["alert_rate_mean"] == 0.02
     assert choose_threshold(d, s) == 60       # 1 extra false alarm ($1.5k) beats 1 missed removal ($50k)
+    # Segment: event R0 has a row in the segment (no alert there) but is caught on its other snapshot
+    e = pd.DataFrame({"snapshot_date": pd.to_datetime(["2025-07-01", "2025-07-03"]), "label": 1, "removal_id": "R0"})
+    assert kpi(e, [0, 95], 90, seg=pd.Series([True, False]))["event_recall"] == 1
 
 
 def test_psi():
