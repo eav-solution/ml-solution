@@ -1,4 +1,4 @@
-"""Self-check cuối cùng: không leak + KPI đạt. Chạy sau train.py:  python check.py"""
+"""Final self-check: no leakage + KPI met. Run after train.py:  python check.py"""
 import json
 
 import pandas as pd
@@ -9,22 +9,22 @@ snaps, _ = load_data()
 m = json.load(open("artifacts/metrics.json"))
 holdout = set(m["split"]["holdout_aircraft"])
 
-# 1) Tỷ lệ dương ~2%
+# 1) Positive rate ~2%
 rate = snaps["label"].mean()
 assert 0.015 <= rate <= 0.025, f"positive rate {rate:.4f}"
 
-# 2) Không leak theo thời gian: cửa sổ nhãn của train/val không tràn sang kỳ sau
+# 2) No temporal leakage: train/val label windows do not reach into the next period
 train, val, test = split(snaps, holdout)
 assert train["horizon_end_date"].max() < pd.Timestamp(VAL_START)
 assert val["horizon_end_date"].max() < pd.Timestamp(TEST_START)
 assert train["snapshot_date"].max() <= pd.Timestamp(TRAIN_END)
 
-# 3) Không leak theo tàu bay / linh kiện
+# 3) No aircraft / component leakage
 assert not set(train["aircraft_id"]) & holdout
 holdout_serials = set(snaps.loc[snaps["aircraft_id"].isin(holdout), "component_serial"])
 assert not set(train["component_serial"]) & holdout_serials
 
-# 4) KPI trên test (LightGBM)
+# 4) KPI on test (LightGBM)
 t = m["lgbm"]["test"]
 assert t["event_recall"] >= 0.80, f"event recall {t['event_recall']}"
 assert t["alert_rate_mean"] <= 0.05, f"alert rate {t['alert_rate_mean']}"

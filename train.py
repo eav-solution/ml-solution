@@ -1,6 +1,6 @@
-"""Huấn luyện + so sánh 2 model, chọn threshold, đánh giá, giám sát drift.
+"""Train + compare 2 models, choose threshold, evaluate, monitor drift.
 
-Chạy:  python train.py   ->  artifacts/*.joblib, artifacts/metrics.json, artifacts/test_scored.csv, figures/*.png
+Run:  python train.py   ->  artifacts/*.joblib, artifacts/metrics.json, artifacts/test_scored.csv, figures/*.png
 """
 import json
 from pathlib import Path
@@ -23,28 +23,28 @@ from features import (CATEGORICALS, NUMERIC_FEATURES, TEST_START, TRAIN_END, VAL
                       Winsorizer, add_features, to_risk_score, apply_baselines, apply_category_maps, clean, fit_baselines,
                       fit_category_maps, load_data, pick_holdout_aircraft, split)
 
-MAX_ALERT_RATE = 0.05     # <= 5 alert / 100 linh kiện đang hoạt động, mỗi lần chấm
-MIN_RECALL = 0.80         # bắt >= 80% số lần tháo thật
+MAX_ALERT_RATE = 0.05     # <= 5 alerts / 100 active components, per scoring run
+MIN_RECALL = 0.80         # catch >= 80% of actual removals
 
 # ---------------------------------------------------------------------------
-# Metric theo góc nhìn MRO
-#   - scoring date = mỗi ngày snapshot (2 ngày/lần), chấm điểm mọi linh kiện đang hoạt động
-#   - alert khi score >= threshold (dùng đúng điều kiện này ở mọi nơi)
-#   - alert rate = số alert / số linh kiện đang hoạt động tại mỗi scoring date
-#   - recall theo sự kiện = tỷ lệ lần tháo thật có >= 1 alert trong 30 cycles trước đó
+# Metrics from the MRO point of view
+#   - scoring date = each snapshot day (every 2 days), all active components are scored
+#   - alert when score >= threshold (the same condition everywhere)
+#   - alert rate = alerts / active components on each scoring date
+#   - event recall = share of actual removals with >= 1 alert in the 30 cycles before
 # ---------------------------------------------------------------------------
 
 
 def distinct_alert_rate(df: pd.DataFrame, scores, thr: float, block_days: int = 6) -> float:
-    """Metric phụ (không phải KPI): chia kỳ thành các khối 6 ngày (~30 cycles),
-    đếm số linh kiện KHÁC NHAU bị alert / số linh kiện đang hoạt động trong khối."""
+    """Secondary metric (not a KPI): split the period into 6-day blocks (~30 cycles),
+    count DISTINCT components alerted / active components in each block."""
     block = (df["snapshot_date"] - df["snapshot_date"].min()).dt.days // block_days
     alerted = df["component_serial"].where(np.asarray(scores) >= thr)
     return float((alerted.groupby(block).nunique() / df["component_serial"].groupby(block).nunique()).mean())
 
 
 def _kpi_scanner(df: pd.DataFrame, scores):
-    """Nguồn duy nhất tính KPI. Chuẩn bị sẵn mã ngày / mã sự kiện để thử hàng nghìn threshold thật nhanh."""
+    """Single source of KPI values. Pre-computes date / event codes so thousands of thresholds are fast to try."""
     scores = np.asarray(scores)
     d_codes, _ = pd.factorize(df["snapshot_date"])
     n_per_date = np.bincount(d_codes)
@@ -65,19 +65,19 @@ def _kpi_scanner(df: pd.DataFrame, scores):
 
 def choose_threshold(df: pd.DataFrame, scores, max_alert_rate: float = 0.05, min_recall: float = 0.80,
                      cost_miss: float = 50_000, cost_false_alarm: float = 1_500) -> tuple[float, dict]:
-    """Trong các threshold đạt cả 2 ràng buộc (alert rate trung bình <= max_alert_rate, recall >= min_recall),
-    chọn threshold có CHI PHÍ MRO (giả định) thấp nhất: số lần tháo bị bỏ sót x cost_miss + số báo động giả
-    x cost_false_alarm. Không threshold nào đạt cả hai -> ưu tiên ngân sách alert, lấy threshold thấp nhất
-    còn trong ngân sách (recall lớn nhất có thể)."""
+    """Among thresholds meeting both constraints (mean alert rate <= max_alert_rate, recall >= min_recall),
+    pick the one with the lowest (assumed) MRO COST: missed removals x cost_miss + false alarms
+    x cost_false_alarm. If none meets both -> the alert budget wins: take the lowest threshold
+    still within budget (highest possible recall)."""
     scores = np.asarray(scores)
     uniq = np.unique(scores)
     cands = uniq if len(uniq) <= 2000 else np.unique(np.quantile(scores, np.linspace(0.80, 1, 2001)))
-    cands = np.append(cands, np.inf)        # 'không alert gì' luôn nằm trong ngân sách
+    cands = np.append(cands, np.inf)        # 'no alerts at all' is always within budget
     evaluate = _kpi_scanner(df, scores)
     results = [(t, evaluate(t)) for t in cands]
-    feasible = [(t, r) for t, r in results if r["alert_rate_mean"] <= max_alert_rate + 1e-9]   # dung sai số thực
+    feasible = [(t, r) for t, r in results if r["alert_rate_mean"] <= max_alert_rate + 1e-9]   # float tolerance
     good = [(t, r) for t, r in feasible if r["event_recall"] >= min_recall]
-    if good:   # chi phí thấp nhất; hòa thì lấy threshold cao hơn (ít alert hơn)
+    if good:   # lowest cost; ties go to the higher threshold (fewer alerts)
         thr, info = min(good, key=lambda x: (mro_cost(x[1], cost_miss, cost_false_alarm), -x[0]))
     else:
         thr, info = min(feasible, key=lambda x: x[0])
@@ -85,7 +85,7 @@ def choose_threshold(df: pd.DataFrame, scores, max_alert_rate: float = 0.05, min
 
 
 def psi(expected, actual, bins: int = 10) -> float:
-    """Population Stability Index: < 0.1 ổn định, 0.1-0.2 cần để ý, > 0.2 drift đáng kể."""
+    """Population Stability Index: < 0.1 stable, 0.1-0.2 watch, > 0.2 significant drift."""
     e = pd.Series(expected).dropna().to_numpy()
     a = pd.Series(actual).dropna().to_numpy()
     edges = np.unique(np.quantile(e, np.linspace(0, 1, bins + 1))[1:-1])
@@ -96,12 +96,12 @@ def psi(expected, actual, bins: int = 10) -> float:
 
 
 def mro_cost(r: dict, cost_miss: float = 50_000, cost_false_alarm: float = 1_500) -> float:
-    """Chi phí GIẢ ĐỊNH từ kết quả của _kpi_scanner: bỏ sót 1 lần tháo (AOG/delay) vs 1 báo động giả."""
+    """ASSUMED cost from a _kpi_scanner result: a missed removal (AOG/delay) vs a false alarm."""
     return r["missed_events"] * cost_miss + r["false_alarms"] * cost_false_alarm
 
 
 def evaluate(df: pd.DataFrame, scores, thr: float) -> dict:
-    """Toàn bộ metric MRO của một model tại một threshold."""
+    """All MRO metrics of one model at one threshold."""
     info = _kpi_scanner(df, scores)(thr)
     info["distinct_alert_rate"] = distinct_alert_rate(df, scores, thr)
     info["met_kpi"] = info["event_recall"] >= MIN_RECALL and info["alert_rate_mean"] <= MAX_ALERT_RATE + 1e-9
@@ -113,10 +113,10 @@ def evaluate(df: pd.DataFrame, scores, thr: float) -> dict:
 # ---------------------------------------------------------------------------
 
 def build_lr(C: float) -> Pipeline:
-    """Model 1 — Logistic Regression: baseline dễ giải thích (mỗi feature 1 hệ số)."""
+    """Model 1 — Logistic Regression: easy-to-explain baseline (one coefficient per feature)."""
     numeric = Pipeline([
         ("winsor", Winsorizer(0.01, 0.99)),                                 # outlier
-        ("impute", SimpleImputer(strategy="median", add_indicator=True)),   # missing + cột *_missing
+        ("impute", SimpleImputer(strategy="median", add_indicator=True)),   # missing + *_missing columns
         ("scale", StandardScaler()),
     ])
     categorical = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=0.01)
@@ -126,7 +126,7 @@ def build_lr(C: float) -> Pipeline:
 
 
 def build_lgbm(scale_pos_weight: float) -> lgb.LGBMClassifier:
-    """Model 2 — LightGBM: nhiều cây nhỏ, cây sau sửa lỗi cây trước; tự xử lý NaN và categorical."""
+    """Model 2 — LightGBM: many small trees, each fixing the previous ones' errors; handles NaN and categoricals natively."""
     return lgb.LGBMClassifier(n_estimators=500, learning_rate=0.05, num_leaves=31,
                               scale_pos_weight=scale_pos_weight, metric="average_precision",
                               random_state=42, verbose=-1)
@@ -146,22 +146,22 @@ def main():
     Path("artifacts").mkdir(exist_ok=True)
     Path("figures").mkdir(exist_ok=True)
 
-    # 1) Đọc + làm sạch + tạo feature
+    # 1) Load + clean + build features
     snaps, removals = load_data()
     df = add_features(clean(snaps), removals)
 
-    # 2) Chia dữ liệu: theo thời gian + giữ riêng 15% tàu bay + purge
+    # 2) Split: by time + hold out 15% of aircraft + purge
     holdout = pick_holdout_aircraft(df["aircraft_id"])
     train, val, test = split(df, holdout)
 
-    # 3) Thống kê chỉ fit trên train, rồi áp lên cả 3 tập
+    # 3) Statistics fitted on train only, then applied to all 3 sets
     baselines = fit_baselines(train)
     cat_maps = fit_category_maps(train)
     train, val, test = [apply_category_maps(apply_baselines(x, baselines), cat_maps) for x in (train, val, test)]
     cols = NUMERIC_FEATURES + CATEGORICALS
     y_tr, y_va = train["label"].to_numpy(), val["label"].to_numpy()
 
-    # 4) Logistic Regression: chọn C theo PR-AUC trên validation
+    # 4) Logistic Regression: choose C by validation PR-AUC
     best = None
     for C in (0.01, 0.1, 1.0):
         m = build_lr(C).fit(train[cols], y_tr)
@@ -171,18 +171,18 @@ def main():
             best = (ap, C, m)
     lr = best[2]
 
-    # 5) LightGBM: scale_pos_weight = neg/pos (xử lý mất cân bằng), early stopping trên validation
+    # 5) LightGBM: scale_pos_weight = neg/pos (class imbalance), early stopping on validation
     spw = (y_tr == 0).sum() / (y_tr == 1).sum()
     lgbm = build_lgbm(spw).fit(train[cols], y_tr, eval_X=(val[cols],), eval_y=(y_va,),
                                callbacks=[lgb.early_stopping(50, verbose=False)])
     print(f"LGBM: best_iteration={lgbm.best_iteration_}, scale_pos_weight={spw:.1f}")
 
-    # 6) Chọn threshold trên VALIDATION, áp nguyên lên TEST
+    # 6) Choose threshold on VALIDATION, apply unchanged to TEST
     metrics, scores = {}, {}
     for name, model in (("lr", lr), ("lgbm", lgbm)):
         p_va = model.predict_proba(val[cols])[:, 1]
         p_te = model.predict_proba(test[cols])[:, 1]
-        # Alert và threshold dùng risk score 0-100 (1 chữ số thập phân) — đúng con số người dùng thấy
+        # Alert and threshold use the 0-100 risk score (1 decimal), the exact number the user sees
         s_va, s_te = to_risk_score(p_va), to_risk_score(p_te)
         thr, _ = choose_threshold(val, s_va, MAX_ALERT_RATE, MIN_RECALL)
         scores[name] = (s_va, s_te, thr, p_te)
@@ -196,7 +196,7 @@ def main():
     metrics["lr"]["C"] = best[1]
     metrics["lgbm"]["best_iteration"] = int(lgbm.best_iteration_)
 
-    # 7) Kết quả theo nhóm (LightGBM, test)
+    # 7) Results by segment (LightGBM, test)
     s_va, s_te, thr, _ = scores["lgbm"]
     months = test["snapshot_date"].dt.to_period("M").astype(str)
     metrics["segments"] = {
@@ -207,7 +207,7 @@ def main():
         "by_month": {mo: _segment(test, s_te, thr, months == mo) for mo in sorted(months.unique())},
     }
 
-    # 8) Drift: PSI giữa train và từng tháng của validation + test
+    # 8) Drift: PSI between train and each month of validation + test
     psi_feats = ["temp", "temp_dev", "vibration", "vibration_slope5", "faults_major_30d", "cycles_since_install"]
     s_tr = to_risk_score(lgbm.predict_proba(train[cols])[:, 1])
     later = pd.concat([val.assign(_s=s_va), test.assign(_s=s_te)])
@@ -225,9 +225,9 @@ def main():
                    (("train", train), ("val", val), ("test", test))},
     }
     with open("artifacts/metrics.json", "w") as f:
-        json.dump(metrics, f, indent=2, default=lambda o: o.item())   # numpy scalar -> số Python
+        json.dump(metrics, f, indent=2, default=lambda o: o.item())   # numpy scalar -> Python number
 
-    # 9) Lưu model (kèm mọi thứ cần để chấm điểm dữ liệu mới giống hệt lúc train)
+    # 9) Save models (with everything needed to score new data exactly as in training)
     for name, model in (("lr", lr), ("lgbm", lgbm)):
         joblib.dump({"model": model, "threshold": scores[name][2], "baselines": baselines,
                      "category_maps": cat_maps, "numeric_features": NUMERIC_FEATURES,
@@ -252,7 +252,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.xlabel("Recall (row level)"); plt.ylabel("Precision"); plt.title("Precision-Recall curve (test)")
     plt.legend(); plt.tight_layout(); plt.savefig("figures/pr_curves.png", dpi=120); plt.close()
 
-    # Recall theo sự kiện vs alert rate
+    # Event recall vs alert rate
     plt.figure(figsize=(6, 5))
     for k in ("lr", "lgbm"):
         ev = _kpi_scanner(test, scores[k][1])
@@ -266,7 +266,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.title("Removals caught vs alert budget (test)\n(dots = threshold chosen on validation)")
     plt.legend(); plt.tight_layout(); plt.savefig("figures/recall_vs_alert_rate.png", dpi=120); plt.close()
 
-    # Phân bố score
+    # Score distribution
     plt.figure(figsize=(6, 4))
     s = scores["lgbm"][1]
     plt.hist(s[y_te == 0], bins=60, alpha=0.6, label="No removal", log=True)
@@ -285,7 +285,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.xlabel("Predicted probability"); plt.ylabel("Observed removal rate"); plt.title("Calibration (test)")
     plt.legend(); plt.tight_layout(); plt.savefig("figures/calibration.png", dpi=120); plt.close()
 
-    # Hệ số Logistic Regression
+    # Logistic Regression coefficients
     coef = pd.Series(lr.named_steps["clf"].coef_[0], index=lr.named_steps["pre"].get_feature_names_out())
     top = coef.reindex(coef.abs().sort_values(ascending=False).index[:15])[::-1]
     plt.figure(figsize=(7, 5))
@@ -293,7 +293,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.xlabel("Standardised coefficient (red = raises risk)"); plt.title("Logistic Regression — top 15")
     plt.tight_layout(); plt.savefig("figures/lr_coefficients.png", dpi=120); plt.close()
 
-    # SHAP (TreeSHAP sẵn có trong LightGBM qua pred_contrib)
+    # SHAP (LightGBM's built-in TreeSHAP via pred_contrib)
     sample = test[cols].sample(min(5000, len(test)), random_state=42)
     contrib = lgbm.predict(sample, pred_contrib=True)[:, :-1]
     shown = sample.copy()
@@ -303,7 +303,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.title("LightGBM — SHAP summary (test sample)"); plt.tight_layout()
     plt.savefig("figures/shap_summary.png", dpi=120); plt.close()
 
-    # PSI theo tháng
+    # PSI by month
     plt.figure(figsize=(8, 4.5))
     for f, by_m in metrics["psi"].items():
         plt.plot(list(by_m), list(by_m.values()), marker="o", label=f, lw=2.5 if f == "score" else 1.2)
@@ -312,7 +312,7 @@ def _figures(test, val, scores, lr, lgbm, cols, metrics):
     plt.xticks(rotation=45); plt.ylabel("PSI vs training data"); plt.title("Drift monitoring by month")
     plt.legend(fontsize=7, ncol=2); plt.tight_layout(); plt.savefig("figures/psi_by_month.png", dpi=120); plt.close()
 
-    # Chi phí MRO giả định theo threshold (validation)
+    # Assumed MRO cost by threshold (validation)
     s_va, _, thr, _ = scores["lgbm"]
     thrs = np.quantile(s_va, np.linspace(0.85, 0.999, 60))
     ev = _kpi_scanner(val, s_va)

@@ -59,8 +59,8 @@ def test_invalid_date_clear_error():
 
 def test_displayed_score_consistent_with_alert():
     from predict import to_risk_score
-    assert to_risk_score(np.array([0.92758]))[0] == 92.7      # cắt xuống, không làm tròn lên 92.8
+    assert to_risk_score(np.array([0.92758]))[0] == 92.7      # truncated, not rounded up to 92.8
     bundle = joblib.load("artifacts/model_lgbm.joblib")
     out = score(bundle, _rows())
     assert (out["alert"] == (out["risk_score"] >= bundle["threshold"])).all()
-    assert bundle["threshold"] == round(bundle["threshold"], 1)   # threshold trên thang risk score
+    assert bundle["threshold"] == round(bundle["threshold"], 1)   # threshold on the risk-score scale

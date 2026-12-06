@@ -1,5 +1,5 @@
-# docker compose run --rm train   -> sinh data, train 2 model, 5 ví dụ giải thích, self-check
-# docker compose run --rm test    -> unit test (tự train trước nếu chưa có data/model, vd. repo mới clone)
+# docker compose run --rm train   -> generate data, train 2 models, 5 explained examples, self-check
+# docker compose run --rm test    -> unit tests (trains first if data/models are missing, e.g. fresh clone)
 x-app: &app
   build: .
   image: mro-poc

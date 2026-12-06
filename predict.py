@@ -1,9 +1,9 @@
-"""Chấm điểm rủi ro cho mọi linh kiện đang hoạt động + giải thích lý do.
+"""Risk score for every active component + reasons.
 
-Chạy:
-  python predict.py                    # chấm ngày gần nhất có đủ đội tàu -> artifacts/predictions.csv
-  python predict.py --date 2025-12-01  # chấm lần chấm gần nhất tại/trước ngày đó (lịch 2 ngày/lần)
-  python predict.py --examples         # 5 ví dụ (3 TP, 1 FP, 1 FN) từ tập test -> artifacts/examples.md
+Run:
+  python predict.py                    # score the latest near-full-fleet date -> artifacts/predictions.csv
+  python predict.py --date 2025-12-01  # score the latest scoring date on/before that day (every 2 days)
+  python predict.py --examples         # 5 examples (3 TP, 1 FP, 1 FN) from the test set -> artifacts/examples.md
 """
 import argparse
 import sys
@@ -14,7 +14,7 @@ import pandas as pd
 
 from features import SENSORS, add_features, apply_baselines, apply_category_maps, clean, load_data, to_risk_score
 
-# Đổi tên feature thành câu dễ đọc cho kỹ sư bảo dưỡng
+# Turn feature names into plain sentences for maintenance engineers
 REASON_TEMPLATES = {
     "vibration": "Vibration reading {value:.2f}",
     "vibration_mean5": "Average vibration over last 5 snapshots {value:.2f}",
@@ -56,7 +56,7 @@ DEV_TEMPLATES = {"vibration": "Vibration {value:.2f} {direction} the fleet basel
 def _reason(feature: str, value) -> str:
     base = feature.split("_")[0]
     if isinstance(value, (float, np.floating)) and np.isnan(value):
-        # Thiếu giá trị có nghĩa khác nhau tùy nhóm feature
+        # A missing value means different things per feature family
         if base in SENSORS and feature.endswith(("_slope5", "_mean5")):
             return f"Not enough recent {base} readings to see a trend"
         if base in SENSORS:
@@ -75,15 +75,15 @@ def _reason(feature: str, value) -> str:
 
 
 def _prepare(bundle: dict, df: pd.DataFrame) -> pd.DataFrame:
-    """Áp đúng các bước đã fit lúc train (mức nền sensor, nhóm categorical)."""
+    """Apply exactly the steps fitted at training time (sensor baselines, category groups)."""
     X = apply_category_maps(apply_baselines(df, bundle["baselines"]), bundle["category_maps"])
     return X[bundle["numeric_features"] + bundle["categoricals"]]
 
 
 def explain(bundle: dict, X: pd.DataFrame, top_k: int = 3) -> list[list[str]]:
-    """Top_k feature đẩy rủi ro LÊN nhiều nhất (SHAP dương lớn nhất) cho từng dòng.
-    SHAP lấy từ TreeSHAP có sẵn trong LightGBM (pred_contrib=True)."""
-    contrib = bundle["model"].predict(X, pred_contrib=True)[:, :-1]     # cột cuối = giá trị nền
+    """Top_k features pushing risk UP the most (largest positive SHAP) for each row.
+    SHAP comes from LightGBM's built-in TreeSHAP (pred_contrib=True)."""
+    contrib = bundle["model"].predict(X, pred_contrib=True)[:, :-1]     # last column = base value
     cols = X.columns
     out = []
     for i in range(len(X)):
@@ -94,12 +94,12 @@ def explain(bundle: dict, X: pd.DataFrame, top_k: int = 3) -> list[list[str]]:
 
 
 def score(bundle: dict, df: pd.DataFrame) -> pd.DataFrame:
-    """df đã qua clean() + add_features(). Trả về df + risk_score (0-100), alert, reason_1..3."""
+    """df after clean() + add_features(). Returns df + risk_score (0-100), alert, reason_1..3."""
     X = _prepare(bundle, df)
     p = bundle["model"].predict_proba(X)[:, 1]
     out = df.copy()
     out["risk_score"] = to_risk_score(p)
-    out["alert"] = out["risk_score"] >= bundle["threshold"]     # threshold ở thang 0-100
+    out["alert"] = out["risk_score"] >= bundle["threshold"]     # threshold on the 0-100 scale
     reasons = explain(bundle, X)
     for k in range(3):
         out[f"reason_{k + 1}"] = [r[k] if len(r) > k else "" for r in reasons]
@@ -110,8 +110,8 @@ def score_date(bundle: dict, date=None) -> pd.DataFrame:
     snaps, removals = load_data()
     counts = snaps.groupby("snapshot_date").size()
     if date is None:
-        # Mặc định: ngày gần nhất có gần đủ đội tàu. Vài tuần cuối của data thiếu dòng vì các snapshot
-        # chưa đủ 30 cycles để biết nhãn đã bị cắt bỏ lúc sinh data (production không có vấn đề này).
+        # Default: latest date with a near-full fleet. The last weeks of data are thin because snapshots
+        # without a complete 30-cycle label window were dropped at generation (not an issue in production).
         date = counts[counts >= 0.9 * counts.median()].index.max()
     else:
         try:
@@ -119,7 +119,7 @@ def score_date(bundle: dict, date=None) -> pd.DataFrame:
         except ValueError:
             print(f"Invalid date '{date}': use YYYY-MM-DD", file=sys.stderr)
             sys.exit(1)
-        # Lịch chấm điểm là mỗi 2 ngày -> lấy lần chấm gần nhất TẠI HOẶC TRƯỚC ngày được hỏi
+        # Scoring runs every 2 days -> take the latest scoring date ON OR BEFORE the requested day
         earlier = counts.index[counts.index <= asked]
         if earlier.empty:
             print(f"No snapshots on or before {asked.date()} (data covers {counts.index.min().date()} "
@@ -128,7 +128,7 @@ def score_date(bundle: dict, date=None) -> pd.DataFrame:
         date = earlier.max()
     date = pd.Timestamp(date)
     active = snaps.loc[snaps["snapshot_date"] == date, "component_serial"]
-    # Feature cần lịch sử -> lấy mọi snapshot TỚI ngày đó của các linh kiện đang hoạt động
+    # Features need history -> take all snapshots UP TO that day for the active components
     hist = snaps[(snaps["snapshot_date"] <= date) & snaps["component_serial"].isin(active)]
     feats = add_features(clean(hist), removals[removals["removal_date"] < date])
     return score(bundle, feats[feats["snapshot_date"] == date]).sort_values("risk_score", ascending=False)

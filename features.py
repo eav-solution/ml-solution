@@ -1,23 +1,23 @@
-"""Làm sạch dữ liệu, tạo feature, chia train/validation/test.
+"""Data cleaning, feature engineering, train/validation/test split.
 
-Dùng chung cho train.py và predict.py để lúc huấn luyện và lúc chấm điểm xử lý GIỐNG HỆT nhau.
-Nguyên tắc chống leak: mọi feature chỉ dùng dữ liệu tại hoặc TRƯỚC ngày snapshot;
-mọi thống kê (median, categories...) chỉ fit trên tập train.
+Shared by train.py and predict.py so training and scoring process data IDENTICALLY.
+Leakage rules: every feature uses only data at or BEFORE the snapshot date;
+every statistic (medians, categories...) is fitted on the training set only.
 """
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
 SENSORS = ["temp", "vibration", "pressure"]
-# Khoảng giá trị hợp lệ về mặt vật lý THEO LOẠI LINH KIỆN (~1.5-5 lần mức nền);
-# ngoài khoảng = sensor đọc sai (âm, gấp 10 lần...) -> coi như thiếu
+# Physically valid range PER COMPONENT TYPE (~1.5-5x the baseline level);
+# outside the range = bad sensor reading (negative, x10...) -> treated as missing
 VALID_RANGES = {
     "vibration": {"pump": (0, 15), "valve": (0, 6), "actuator": (0, 12),
                   "generator": (0, 25), "sensor_unit": (0, 4)},
     "pressure":  {"pump": (0, 4500), "valve": (0, 2500), "actuator": (0, 3500),
                   "generator": (0, 400), "sensor_unit": (0, 200)},
 }
-FALLBACK_RANGES = {"temp": (-60, 200), "vibration": (0, 50), "pressure": (0, 5000)}   # temp + loại lạ
+FALLBACK_RANGES = {"temp": (-60, 200), "vibration": (0, 50), "pressure": (0, 5000)}   # temp + unknown types
 CATEGORICALS = ["aircraft_type", "operator", "climate_zone", "component_type", "manufacturer", "part_number"]
 
 TRAIN_END = "2024-12-31"
@@ -34,7 +34,7 @@ NUMERIC_FEATURES = (
        "days_since_last_fault", "history_length", "is_new_component", "n_sensors_missing",
        "position_prior_unsched_removals"]
 )
-# Không đưa vào model: id, ngày, label, removal_id, horizon_end_date (gây leak hoặc vô nghĩa)
+# Not model inputs: ids, dates, label, removal_id, horizon_end_date (leakage or meaningless)
 
 
 def load_data(data_dir: str = "data") -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -44,7 +44,7 @@ def load_data(data_dir: str = "data") -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def clean(df: pd.DataFrame) -> pd.DataFrame:
-    """Giá trị cảm biến vô lý (âm, quá lớn) -> NaN. Giá trị cao nhưng hợp lệ được giữ nguyên."""
+    """Impossible sensor values (negative, too large) -> NaN. High but valid values are kept."""
     df = df.copy()
     ctype = df["component_type"].astype(str)
     for s in SENSORS:
@@ -56,14 +56,14 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def to_risk_score(p) -> np.ndarray:
-    """Xác suất model -> risk score 0-100, CẮT (không làm tròn) xuống 1 chữ số thập phân.
-    Alert so sánh trên chính con số hiển thị này, nên '>= threshold' luôn khớp với cái người dùng thấy."""
+    """Model probability -> risk score 0-100, TRUNCATED (not rounded) to 1 decimal.
+    Alerts compare this displayed number, so '>= threshold' always matches what the user sees."""
     return np.floor(np.asarray(p, dtype=float) * 1000 + 1e-6) / 10
 
 
 class Winsorizer(BaseEstimator, TransformerMixin):
-    """Cắt giá trị ngoại lai về percentile 1% / 99% của TRAIN (chỉ dùng cho Logistic Regression).
-    Đặt ở module này (không phải train.py) để model đã lưu load được từ script khác."""
+    """Clip outliers to the 1% / 99% percentiles of TRAIN (Logistic Regression only).
+    Lives in this module (not train.py) so the saved model can be loaded from other scripts."""
 
     def __init__(self, low: float = 0.01, high: float = 0.99):
         self.low, self.high = low, high
@@ -75,15 +75,15 @@ class Winsorizer(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X):
-        return np.clip(np.asarray(X, dtype=float), self.lo_, self.hi_)   # NaN giữ nguyên
+        return np.clip(np.asarray(X, dtype=float), self.lo_, self.hi_)   # NaN stays NaN
 
     def get_feature_names_out(self, input_features=None):
         return np.asarray(input_features)
 
 
 def _rolling_slope(df: pd.DataFrame, col: str, window: int = 5) -> pd.Series:
-    """Độ dốc OLS của `col` theo thứ tự snapshot trong `window` snapshot gần nhất (bỏ qua NaN).
-    slope = (n*Σty - Σt*Σy) / (n*Σt² - (Σt)²), cần ít nhất 3 điểm."""
+    """OLS slope of `col` over snapshot order in the last `window` snapshots (NaN ignored).
+    slope = (n*Σty - Σt*Σy) / (n*Σt² - (Σt)²), needs at least 3 points."""
     y = df[col]
     t = df.groupby("component_serial").cumcount().astype(float).where(y.notna())
     parts = pd.DataFrame({"n": y.notna().astype(float), "t": t, "y": y, "ty": t * y, "tt": t * t,
@@ -101,12 +101,12 @@ def add_features(df: pd.DataFrame, removals: pd.DataFrame) -> pd.DataFrame:
     df = df.sort_values(["component_serial", "snapshot_date"])
     g = df.groupby("component_serial")
 
-    # Cảm biến: trung bình 5 snapshot gần nhất + xu hướng (slope)
+    # Sensors: mean of the last 5 snapshots + trend (slope)
     for s in SENSORS:
         df[f"{s}_mean5"] = g[s].rolling(5, min_periods=3).mean().reset_index(level=0, drop=True)
         df[f"{s}_slope5"] = _rolling_slope(df, s)
 
-    # Mã lỗi: số lần trong 30 / 90 ngày gần nhất (chỉ nhìn về quá khứ)
+    # Fault codes: counts over the last 30 / 90 days (backward-looking only)
     for w in (30, 90):
         r = (df.groupby("component_serial").rolling(f"{w}D", on="snapshot_date")[["faults_minor", "faults_major"]]
              .sum().reset_index(level=0, drop=True))
@@ -116,12 +116,12 @@ def add_features(df: pd.DataFrame, removals: pd.DataFrame) -> pd.DataFrame:
     last_fault = last_fault.groupby(df["component_serial"]).ffill()
     df["days_since_last_fault"] = (df["snapshot_date"] - last_fault).dt.days
 
-    # Lịch sử / linh kiện mới
+    # History / new component
     df["history_length"] = g.cumcount()
     df["is_new_component"] = (df["cycles_since_install"] < 50).astype(int)
     df["n_sensors_missing"] = df[SENSORS].isna().sum(axis=1)
 
-    # Số lần tháo ngoài kế hoạch TRƯỚC ĐÂY ở cùng vị trí lắp (removal_date < snapshot_date)
+    # Unscheduled removals at the same position BEFORE the snapshot (removal_date < snapshot_date)
     r = removals[removals["removal_type"] == "unscheduled"][["position_id", "removal_date"]].copy()
     r["removal_date"] = r["removal_date"].astype("datetime64[ns]")
     r = r.sort_values("removal_date")
@@ -134,7 +134,7 @@ def add_features(df: pd.DataFrame, removals: pd.DataFrame) -> pd.DataFrame:
 
 
 def fit_baselines(train: pd.DataFrame) -> dict:
-    """Mức nền (median) của từng sensor theo loại linh kiện — chỉ tính trên train."""
+    """Baseline (median) of each sensor per component type, computed on train only."""
     return {s: train.groupby("component_type")[s].median().to_dict() for s in SENSORS}
 
 
@@ -146,7 +146,7 @@ def apply_baselines(df: pd.DataFrame, baselines: dict) -> pd.DataFrame:
 
 
 def fit_category_maps(train: pd.DataFrame, min_frac: float = 0.01) -> dict[str, list[str]]:
-    """Giữ các giá trị chiếm >= min_frac của train; còn lại (và giá trị lạ lúc predict) -> 'other'."""
+    """Keep values with >= min_frac of train; the rest (and unseen values at scoring time) -> 'other'."""
     maps = {}
     for c in CATEGORICALS:
         vc = train[c].astype(str).value_counts(normalize=True)
@@ -169,8 +169,8 @@ def pick_holdout_aircraft(aircraft_ids, frac: float = 0.15, seed: int = 42) -> s
 
 
 def split(df: pd.DataFrame, holdout: set[str]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Chia theo thời gian + giữ riêng một nhóm tàu bay.
-    Purge: bỏ dòng có cửa sổ nhãn (horizon_end_date) tràn sang kỳ sau, vì nhãn đó 'nhìn thấy' tương lai."""
+    """Time-based split + a held-out group of aircraft.
+    Purge: drop rows whose label window (horizon_end_date) reaches into the next period, because that label 'sees' the future."""
     d, h = df["snapshot_date"], df["horizon_end_date"]
     train = df[(d <= TRAIN_END) & (h < VAL_START) & ~df["aircraft_id"].isin(holdout)]
     val = df[(d >= VAL_START) & (d <= VAL_END) & (h < TEST_START)]

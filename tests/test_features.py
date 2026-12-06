@@ -35,7 +35,7 @@ def test_rolling_features_do_not_look_ahead():
 def test_fault_window_30_days():
     f = add_features(_serial([1.] * 20, faults_major=[1] + [0] * 19), EMPTY_REM)
     assert f.loc[0, "faults_major_30d"] == 1
-    assert f.loc[16, "faults_major_30d"] == 0          # ngày 32 > 30 ngày
+    assert f.loc[16, "faults_major_30d"] == 0          # day 32 > 30 days
 
 
 def test_position_history_counts_only_past_removals():
@@ -52,7 +52,7 @@ def test_split_purges_and_holds_out_aircraft():
         "aircraft_id": ["A1", "A1", "A1", "A1", "A9"],
     })
     tr, va, te = split(df, holdout={"A9"})
-    assert tr["snapshot_date"].tolist() == [pd.Timestamp("2024-12-20")]   # dòng 12-30 bị purge
+    assert tr["snapshot_date"].tolist() == [pd.Timestamp("2024-12-20")]   # 12-30 row is purged
     assert "A9" not in set(tr["aircraft_id"])
     assert len(va) == 1 and len(te) == 2
 
@@ -66,8 +66,8 @@ def test_unknown_category_maps_to_other():          # Review Focus 1
 
 
 def test_x10_outliers_caught_per_component_type():
-    # ×10 lỗi đọc: vibration 30 vô lý với pump (nền ~3) nhưng 12 vẫn hợp lệ;
-    # pressure 2000 vô lý với generator (nền ~200) nhưng hợp lệ với valve
+    # x10 misreads: vibration 30 is impossible for a pump (baseline ~3) but 12 is valid;
+    # pressure 2000 is impossible for a generator (baseline ~200) but valid for a valve
     df = pd.DataFrame({"component_type": ["pump", "pump", "generator", "valve"],
                        "temp": 50.0, "vibration": [30.0, 12.0, 4.0, 1.0],
                        "pressure": [3000.0, 3000.0, 2000.0, 2000.0]})

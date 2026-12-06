@@ -11,7 +11,7 @@ def test_columns_and_label_rate():
     for c in ["snapshot_date", "aircraft_id", "component_serial", "position_id", "temp", "vibration",
               "pressure", "faults_minor", "faults_major", "horizon_end_date", "label", "removal_id"]:
         assert c in snaps.columns
-    assert 0.010 <= snaps["label"].mean() <= 0.035   # tập nhỏ, biên rộng hơn
+    assert 0.010 <= snaps["label"].mean() <= 0.035   # small sample, wider bounds
 
 
 def test_snapshots_on_common_two_day_grid():
@@ -36,6 +36,6 @@ def test_positive_rows_point_to_unscheduled_removal():
 def test_data_quality_issues_injected():
     snaps, _ = _small()
     assert 0.03 <= snaps["temp"].isna().mean() <= 0.20
-    assert (snaps["vibration"] < 0).any() or (snaps["vibration"] > 50).any()   # có outlier vô lý
-    assert snaps.groupby("component_serial").size().min() <= 3                 # có linh kiện mới
+    assert (snaps["vibration"] < 0).any() or (snaps["vibration"] > 50).any()   # impossible outliers present
+    assert snaps.groupby("component_serial").size().min() <= 3                 # new components present
     assert snaps["part_number"].nunique() >= 15
