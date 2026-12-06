@@ -1,0 +1,22 @@
+# docker compose run --rm train   -> sinh data, train 2 model, 5 ví dụ giải thích, self-check
+# docker compose run --rm test    -> unit test (tự train trước nếu chưa có data/model, vd. repo mới clone)
+x-app: &app
+  build: .
+  image: mro-poc
+  volumes:
+    - .:/app
+
+services:
+  train:
+    <<: *app
+    command:
+      - sh
+      - -c
+      - python generate_data.py && python train.py && python predict.py --examples && python check.py
+
+  test:
+    <<: *app
+    command:
+      - sh
+      - -c
+      - "{ [ -f data/snapshots.csv ] && [ -f artifacts/model_lgbm.joblib ] && [ -f artifacts/test_scored.csv ]; } || { python generate_data.py && python train.py; } && pytest -q"
